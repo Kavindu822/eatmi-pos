@@ -10,10 +10,21 @@ function isCloudEnvironment(): boolean {
   return !existsSync(localDbPath);
 }
 
+// Format a Date into Sri Lanka (Asia/Colombo) YYYY-MM-DD so Live Monitor & Z-Report match 24/7
+function getColomboDateStr(dateInput: Date | string): string {
+  try {
+    const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
+    if (isNaN(d.getTime())) return '';
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Colombo' }).format(d);
+  } catch {
+    return '';
+  }
+}
+
 // Helper to compute POS summary metrics (used in both Local & Cloud mode)
 function computeSummary(products: any[], customers: any[], sales: any[]) {
-  const todayStr = new Date().toISOString().slice(0, 10);
-  const todaySales = sales.filter((s: any) => s.created && s.created.startsWith(todayStr));
+  const todayStr = getColomboDateStr(new Date()) || new Date().toISOString().slice(0, 10);
+  const todaySales = sales.filter((s: any) => s.created && getColomboDateStr(s.created) === todayStr);
   const todayRevenue = todaySales.reduce((acc: number, s: any) => acc + (s.total || 0), 0);
   const todayOrdersCount = todaySales.length;
   const avgOrderValue = todayOrdersCount > 0 ? Math.round(todayRevenue / todayOrdersCount) : 0;
@@ -312,7 +323,7 @@ export async function POST(req: NextRequest) {
       }
 
       // --- LOCAL CHECKOUT (SQLite) ---
-      const { getDatabase } = await import('@/lib/db');
+      const { getDatabase, getCorrectedNowIso } = await import('@/lib/db');
       const db = getDatabase();
 
       const productMap = new Map<string, any>();
@@ -386,9 +397,10 @@ export async function POST(req: NextRequest) {
       const status = String(b.status || 'completed');
       const cashier = String(b.cashier || 'Cashier 1');
 
+      const now = getCorrectedNowIso();
       const sale = {
         id,
-        created: new Date().toISOString(),
+        created: now,
         customer_id: customer ? customer.id : null,
         customer_name: customer ? customer.name : 'Walk-in Patron',
         items: JSON.stringify(lineItems),
@@ -418,8 +430,6 @@ export async function POST(req: NextRequest) {
           sale.payment, sale.tendered, sale.order_type, sale.table_no, sale.notes,
           sale.status, sale.cashier
         );
-
-        const now = new Date().toISOString();
 
         for (const [pid, qty] of requestedQty.entries()) {
           db.prepare('UPDATE products SET stock = stock - ?, updated_at = ? WHERE id = ?').run(qty, now, pid);
@@ -663,8 +673,9 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ ok: true, product: prodRes.rows[0] });
       }
 
-      const { getDatabase } = await import('@/lib/db');
+      const { getDatabase, getCorrectedNowIso } = await import('@/lib/db');
       const db = getDatabase();
+      const localNow = getCorrectedNowIso();
       const targetCategory = db.prepare('SELECT * FROM categories WHERE id=?').get(category_id) as any;
       if (!targetCategory) {
         return NextResponse.json({ error: 'Selected category does not exist. Please select a valid category.' }, { status: 400 });
@@ -688,7 +699,7 @@ export async function POST(req: NextRequest) {
           description=excluded.description,
           is_active=excluded.is_active,
           updated_at=excluded.updated_at
-      `).run(id, name, sku, category_id, category, price, cost, stock, image, badge, dietary, description, is_active, now);
+      `).run(id, name, sku, category_id, category, price, cost, stock, image, badge, dietary, description, is_active, localNow);
 
       // Replicate to Turso if online
       try {
@@ -712,8 +723,9 @@ export async function POST(req: NextRequest) {
               is_active=excluded.is_active,
               updated_at=excluded.updated_at
           `,
-          args: [id, name, sku, category_id, category, price, cost, stock, image, badge, dietary, description, is_active, now]
+          args: [id, name, sku, category_id, category, price, cost, stock, image, badge, dietary, description, is_active, localNow]
         });
+        db.prepare('UPDATE products SET synced_stock = stock WHERE id = ?').run(id);
       } catch (cloudErr) {}
 
       const product = db.prepare('SELECT * FROM products WHERE id=?').get(id);
@@ -765,12 +777,14 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ ok: true, product: prodRes.rows[0] });
       }
 
-      const { getDatabase } = await import('@/lib/db');
+      const { getDatabase, getCorrectedNowIso } = await import('@/lib/db');
       const db = getDatabase();
-      db.prepare('UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ?').run(qty, now, id);
+      const localNow = getCorrectedNowIso();
+      db.prepare('UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ?').run(qty, localNow, id);
       try {
         const turso = getTursoClient();
-        await turso.execute({ sql: 'UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ?', args: [qty, now, id] });
+        await turso.execute({ sql: 'UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ?', args: [qty, localNow, id] });
+        db.prepare('UPDATE products SET synced_stock = CASE WHEN synced_stock IS NOT NULL THEN synced_stock + ? ELSE stock END WHERE id = ?').run(qty, id);
       } catch (cloudErr) {}
       const product = db.prepare('SELECT * FROM products WHERE id=?').get(id);
       return NextResponse.json({ ok: true, product });
@@ -1054,8 +1068,9 @@ export async function POST(req: NextRequest) {
       }
 
       // --- LOCAL ENVIRONMENT (SQLite + Turso Sync) ---
-      const { getDatabase } = await import('@/lib/db');
+      const { getDatabase, getCorrectedNowIso } = await import('@/lib/db');
       const db = getDatabase();
+      const localNow = getCorrectedNowIso();
 
       let sale = db.prepare('SELECT * FROM sales WHERE id=?').get(id) as any;
       if (!sale) {
@@ -1088,15 +1103,19 @@ export async function POST(req: NextRequest) {
 
           if (prod) {
             const newStock = Number(prod.stock || 0) + qty;
-            db.prepare('UPDATE products SET stock=?, updated_at=? WHERE id=?').run(newStock, now, prod.id);
+            db.prepare('UPDATE products SET stock=?, updated_at=? WHERE id=?').run(newStock, localNow, prod.id);
 
-            try {
-              const turso = getTursoClient();
-              await turso.execute({
-                sql: 'UPDATE products SET stock=?, updated_at=? WHERE id=?',
-                args: [newStock, now, prod.id]
-              });
-            } catch (e) {}
+            // Only push restoration to Turso if the deleted sale had already synced to Turso
+            if (Number(sale.synced) === 1) {
+              try {
+                const turso = getTursoClient();
+                await turso.execute({
+                  sql: 'UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ?',
+                  args: [qty, localNow, prod.id]
+                });
+                db.prepare('UPDATE products SET synced_stock = CASE WHEN synced_stock IS NOT NULL THEN synced_stock + ? ELSE stock END WHERE id = ?').run(qty, prod.id);
+              } catch (e) {}
+            }
           }
         }
       }

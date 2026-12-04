@@ -3,40 +3,73 @@ import { existsSync, writeFileSync, readFileSync, readdirSync, mkdirSync } from 
 import { join } from 'node:path';
 import { getTursoClient } from '@/lib/turso';
 
+let activeSyncPromise: Promise<{ status: number; body: any }> | null = null;
+
 export async function GET() {
   return POST();
 }
 
 export async function POST() {
+  if (activeSyncPromise) {
+    const res = await activeSyncPromise;
+    return NextResponse.json(res.body, { status: res.status });
+  }
+
+  activeSyncPromise = runSync();
+  try {
+    const res = await activeSyncPromise;
+    return NextResponse.json(res.body, { status: res.status });
+  } finally {
+    activeSyncPromise = null;
+  }
+}
+
+async function runSync(): Promise<{ status: number; body: any }> {
   try {
     const isVercel = process.env.VERCEL === '1';
     if (isVercel) {
-      return NextResponse.json({
-        ok: true,
-        isCloud: true,
-        message: 'Running cloud-native on Vercel with Turso database.'
-      });
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          isCloud: true,
+          message: 'Running cloud-native on Vercel with Turso database.'
+        }
+      };
     }
 
     // Dynamic import to avoid node:sqlite on environments without it
-    const { getDatabase } = await import('@/lib/db');
+    const { getDatabase, setLocalClockSkewMs } = await import('@/lib/db');
     const db = getDatabase();
 
     // 1. Connect to Turso Cloud
     const turso = getTursoClient();
 
-    // Fast connectivity check
+    // Fast connectivity check + calibrate local clock against authoritative Turso UTC time
+    let tursoNowIso = new Date().toISOString();
     try {
-      await turso.execute('SELECT 1');
+      const clockRes = await turso.execute('SELECT CURRENT_TIMESTAMP as ts');
+      const rawTs = clockRes.rows[0]?.ts;
+      if (rawTs) {
+        tursoNowIso = new Date(String(rawTs).replace(' ', 'T') + 'Z').toISOString();
+        const tursoMs = new Date(tursoNowIso).getTime();
+        if (Number.isFinite(tursoMs)) {
+          setLocalClockSkewMs(Date.now() - tursoMs);
+        }
+      }
     } catch (netErr: any) {
       const pendingSales = (db.prepare('SELECT COUNT(*) as count FROM sales WHERE synced = 0').get() as any)?.count || 0;
-      return NextResponse.json({
-        ok: false,
-        offline: true,
-        pendingCount: pendingSales,
-        message: 'Offline mode: Changes saved locally in counter.sqlite. Will sync when internet is back.'
-      });
+      return {
+        status: 200,
+        body: {
+          ok: false,
+          offline: true,
+          pendingCount: pendingSales,
+          message: 'Offline mode: Changes saved locally in counter.sqlite. Will sync when internet is back.'
+        }
+      };
     }
+    const tursoNowMs = new Date(tursoNowIso).getTime();
 
     // -------------------------------------------------------------
     // STEP 2: SYNC DELETED RECORDS (TOMBSTONES)
@@ -210,92 +243,141 @@ export async function POST() {
             lp.price, lp.cost || 0, lp.stock || 0, lp.image || '',
             lp.badge || '', lp.dietary || '', lp.description || '',
             lp.is_active !== undefined ? (Number(lp.is_active) ? 1 : 0) : 1,
-            lp.updated_at || ''
+            tursoNowIso
           ]
         });
+        db.prepare('UPDATE products SET synced_stock = ? WHERE id = ?').run(Number(lp.stock || 0), lp.id);
       } else {
-        const localTime = lp.updated_at ? new Date(lp.updated_at).getTime() : 0;
-        const tursoTime = tp.updated_at ? new Date(tp.updated_at).getTime() : 0;
+        const parsedLocalTime = lp.updated_at ? new Date(lp.updated_at).getTime() : 0;
+        const rawLocalTime = Number.isFinite(parsedLocalTime) ? parsedLocalTime : 0;
+        // Guard against future timestamps caused by skewed local PC clocks
+        const localTime = rawLocalTime > tursoNowMs + 60000 ? 0 : rawLocalTime;
+        const parsedTursoTime = tp.updated_at ? new Date(tp.updated_at).getTime() : 0;
+        const tursoTime = Number.isFinite(parsedTursoTime) ? parsedTursoTime : 0;
 
         const L = Number(lp.stock || 0);
         const T = Number(tp.stock || 0);
         const qOffline = offlineIssuedQty.get(String(lp.id)) || 0;
         const qCloud = cloudIssuedQty.get(String(lp.id)) || 0;
-
-        const localBase = L + qOffline;
-        const tursoBase = T + qCloud;
+        const hasBaseline = lp.synced_stock !== null && lp.synced_stock !== undefined;
 
         let balancedStock = L;
+        let tursoStockDelta = 0;
+        let localStockDelta = 0;
 
-        if (qOffline === 0 && qCloud === 0) {
-          if (tursoTime > localTime) {
-            balancedStock = T;
-          } else if (localTime > tursoTime) {
-            balancedStock = L;
+        if (hasBaseline) {
+          // 3-way merge using last synced baseline (100% immune to clock skew!)
+          const B = Number(lp.synced_stock);
+          const deltaLocal = L - B;
+          const deltaCloud = T - B;
+          balancedStock = Math.max(0, B + deltaLocal + deltaCloud);
+          tursoStockDelta = deltaLocal;
+          localStockDelta = deltaCloud;
+        } else {
+          // First sync after schema migration (no synced_stock baseline yet)
+          const localBase = L + qOffline;
+          const tursoBase = T + qCloud;
+
+          if (qOffline === 0 && qCloud === 0) {
+            if (T > L) {
+              balancedStock = T;
+            } else if (tursoTime > localTime) {
+              balancedStock = T;
+            } else if (localTime > tursoTime) {
+              balancedStock = L;
+            } else {
+              balancedStock = Math.min(L, T);
+            }
+          } else if (tursoBase > localBase) {
+            balancedStock = Math.max(0, T - qOffline);
+          } else if (tursoTime > localTime) {
+            balancedStock = Math.max(0, T - qOffline);
+          } else if (localBase > tursoBase) {
+            balancedStock = Math.max(0, L - qCloud);
           } else {
-            balancedStock = Math.min(L, T);
+            balancedStock = Math.max(0, localBase - qOffline - qCloud);
           }
-        } else if (tursoBase > localBase) {
-          // Stock was added on Cloud (e.g. Owner restocked +qty on Vercel while shop PC was offline)
-          // Keep owner's added stock (+ add quantity) AND reduce cashier's offline sales (- issuing quantity):
-          balancedStock = Math.max(0, T - qOffline);
-        } else if (tursoTime > localTime) {
-          // Cloud was edited more recently (e.g. inventory audit/adjustment on Cloud)
-          // Reduce cashier's offline sales from the owner's updated baseline:
-          balancedStock = Math.max(0, T - qOffline);
-        } else if (localBase > tursoBase) {
-          // Stock was added locally on shop PC
-          balancedStock = Math.max(0, L - qCloud);
-        } else {
-          // Normal offline sales without restock on either side:
-          balancedStock = Math.max(0, localBase - qOffline - qCloud);
+          tursoStockDelta = balancedStock - T;
+          localStockDelta = balancedStock - L;
         }
 
-        let target = { ...lp };
-        let metadataFromCloud = false;
+        const hasMetadataDiff =
+          String(lp.name || '') !== String(tp.name || '') ||
+          String(lp.sku || '') !== String(tp.sku || '') ||
+          String(lp.category_id || '') !== String(tp.category_id || '') ||
+          String(lp.category || '') !== String(tp.category || '') ||
+          Number(lp.price || 0) !== Number(tp.price || 0) ||
+          Number(lp.cost || 0) !== Number(tp.cost || 0) ||
+          String(lp.image || '') !== String(tp.image || '') ||
+          String(lp.badge || '') !== String(tp.badge || '') ||
+          String(lp.dietary || '') !== String(tp.dietary || '') ||
+          String(lp.description || '') !== String(tp.description || '') ||
+          (Number(lp.is_active) ? 1 : 0) !== (Number(tp.is_active) ? 1 : 0);
 
-        if (tursoTime > localTime) {
-          target = { ...tp };
-          metadataFromCloud = true;
-        } else {
-          target = { ...lp };
+        const metadataFromCloud = tursoTime >= localTime;
+        const target = metadataFromCloud ? { ...tp } : { ...lp };
+
+        const pushStockToTurso = tursoStockDelta !== 0;
+        const pushMetaToTurso = hasMetadataDiff && !metadataFromCloud;
+
+        if (pushStockToTurso || pushMetaToTurso) {
+          if (hasBaseline && pushStockToTurso) {
+            if (pushMetaToTurso) {
+              await turso.execute({
+                sql: `UPDATE products SET
+                        name = ?, sku = ?, category_id = ?, category = ?,
+                        price = ?, cost = ?, stock = MAX(0, stock + ?), image = ?,
+                        badge = ?, dietary = ?, description = ?, is_active = ?,
+                        updated_at = ?
+                      WHERE id = ?`,
+                args: [
+                  target.name, target.sku, target.category_id || '', target.category,
+                  Number(target.price), Number(target.cost || 0), tursoStockDelta, String(target.image || ''),
+                  String(target.badge || ''), String(target.dietary || ''), String(target.description || ''),
+                  Number(target.is_active) ? 1 : 0, tursoNowIso, lp.id
+                ]
+              });
+            } else {
+              await turso.execute({
+                sql: 'UPDATE products SET stock = MAX(0, stock + ?), updated_at = ? WHERE id = ?',
+                args: [tursoStockDelta, tursoNowIso, lp.id]
+              });
+            }
+          } else {
+            await turso.execute({
+              sql: `UPDATE products SET
+                      name = ?, sku = ?, category_id = ?, category = ?,
+                      price = ?, cost = ?, stock = ?, image = ?,
+                      badge = ?, dietary = ?, description = ?, is_active = ?,
+                      updated_at = ?
+                    WHERE id = ?`,
+              args: [
+                target.name, target.sku, target.category_id || '', target.category,
+                Number(target.price), Number(target.cost || 0), Number(balancedStock), String(target.image || ''),
+                String(target.badge || ''), String(target.dietary || ''), String(target.description || ''),
+                Number(target.is_active) ? 1 : 0, tursoNowIso, lp.id
+              ]
+            });
+          }
         }
-        target.stock = balancedStock;
 
-        const syncTimestamp = new Date().toISOString();
-        const updateTurso = Number(tp.stock) !== balancedStock || (!metadataFromCloud && localTime > tursoTime);
-        const updateLocal = Number(lp.stock) !== balancedStock || (metadataFromCloud && tursoTime > localTime);
+        const pullMetaToLocal = hasMetadataDiff && metadataFromCloud;
+        const pullStockToLocal = localStockDelta !== 0 || !hasBaseline || Number(lp.synced_stock) !== balancedStock;
 
-        if (updateTurso) {
-          await turso.execute({
-            sql: `UPDATE products SET
-                    name = ?, sku = ?, category_id = ?, category = ?,
-                    price = ?, cost = ?, stock = ?, image = ?,
-                    badge = ?, dietary = ?, description = ?, is_active = ?,
-                    updated_at = ?
-                  WHERE id = ?`,
-            args: [
-              target.name, target.sku, target.category_id || '', target.category,
-              Number(target.price), Number(target.cost || 0), Number(balancedStock), String(target.image || ''),
-              String(target.badge || ''), String(target.dietary || ''), String(target.description || ''),
-              Number(target.is_active) ? 1 : 0, syncTimestamp, target.id
-            ]
-          });
-        }
-
-        if (updateLocal) {
+        if (pullMetaToLocal || pullStockToLocal) {
+          const nextUpdatedAt = pullMetaToLocal ? (tp.updated_at || tursoNowIso) : (lp.updated_at || tursoNowIso);
           db.prepare(`
             UPDATE products SET
               name = ?, sku = ?, category_id = ?, category = ?,
-              price = ?, cost = ?, stock = ?, image = ?,
+              price = ?, cost = ?, stock = MAX(0, stock + ?), image = ?,
               badge = ?, dietary = ?, description = ?, is_active = ?,
-              updated_at = ?
+              updated_at = ?, synced_stock = ?
             WHERE id = ?
           `).run(
             target.name, target.sku, target.category_id || '', target.category,
-            Number(target.price), Number(target.cost || 0), Number(balancedStock), String(target.image || ''),
+            Number(target.price), Number(target.cost || 0), localStockDelta, String(target.image || ''),
             String(target.badge || ''), String(target.dietary || ''), String(target.description || ''),
-            Number(target.is_active) ? 1 : 0, syncTimestamp, target.id
+            Number(target.is_active) ? 1 : 0, nextUpdatedAt, balancedStock, lp.id
           );
         }
       }
@@ -305,14 +387,14 @@ export async function POST() {
     for (const tp of tursoProducts) {
       if (!localProdMap.has(String(tp.id))) {
         db.prepare(`
-          INSERT INTO products(id, name, sku, category_id, category, price, cost, stock, image, badge, dietary, description, is_active, updated_at)
-          VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO products(id, name, sku, category_id, category, price, cost, stock, image, badge, dietary, description, is_active, updated_at, synced_stock)
+          VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
           String(tp.id), String(tp.name), String(tp.sku), String(tp.category_id || ''),
           String(tp.category), Number(tp.price), Number(tp.cost || 0), Number(tp.stock || 0),
           String(tp.image || ''), String(tp.badge || ''), String(tp.dietary || ''),
           String(tp.description || ''), tp.is_active !== undefined ? (Number(tp.is_active) ? 1 : 0) : 1,
-          String(tp.updated_at || '')
+          String(tp.updated_at || ''), Number(tp.stock || 0)
         );
       }
     }
@@ -605,25 +687,28 @@ export async function POST() {
     const finalCustomerCount = (db.prepare('SELECT COUNT(*) as count FROM customers').get() as any)?.count || 0;
     const finalCategoryCount = (db.prepare('SELECT COUNT(*) as count FROM categories').get() as any)?.count || 0;
 
-    return NextResponse.json({
-      ok: true,
-      pushedSales: pushedCount,
-      downloadedMedia: downloadedMediaCount,
-      categoriesCount: finalCategoryCount,
-      productsCount: finalProductCount,
-      customersCount: finalCustomerCount,
-      pendingCount: remainingUnsynced,
-      lastSyncTime: new Date().toISOString()
-    });
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        pushedSales: pushedCount,
+        downloadedMedia: downloadedMediaCount,
+        categoriesCount: finalCategoryCount,
+        productsCount: finalProductCount,
+        customersCount: finalCustomerCount,
+        pendingCount: remainingUnsynced,
+        lastSyncTime: tursoNowIso
+      }
+    };
   } catch (error: any) {
     console.error('Bidirectional Sync Error:', error);
-    return NextResponse.json(
-      {
+    return {
+      status: 500,
+      body: {
         ok: false,
         error: error.message || 'Synchronization failed',
         offline: true
-      },
-      { status: 500 }
-    );
+      }
+    };
   }
 }

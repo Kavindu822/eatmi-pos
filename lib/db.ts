@@ -85,6 +85,7 @@ export function getDatabase(): DatabaseSync {
   ensureColumn('products', 'cost', "INTEGER DEFAULT 0");
   ensureColumn('products', 'is_active', "INTEGER DEFAULT 1");
   ensureColumn('products', 'updated_at', "TEXT DEFAULT ''");
+  ensureColumn('products', 'synced_stock', "INTEGER DEFAULT NULL");
   ensureColumn('customers', 'created_at', "TEXT DEFAULT ''");
   ensureColumn('customers', 'updated_at', "TEXT DEFAULT ''");
 
@@ -135,6 +136,14 @@ export function getDatabase(): DatabaseSync {
     );
   `);
   ensureColumn('settings', 'updated_at', "TEXT DEFAULT ''");
+
+  // 5b. Local-only sync metadata (never synced to Turso)
+  _db.exec(`
+    CREATE TABLE IF NOT EXISTS local_meta (
+      key TEXT PRIMARY KEY NOT NULL,
+      value TEXT NOT NULL
+    );
+  `);
 
   function ensureSetting(key: string, defaultValue: string) {
     const exists = _db!.prepare("SELECT value FROM settings WHERE key=?").get(key);
@@ -345,5 +354,25 @@ export function getDatabase(): DatabaseSync {
   }
 
   return _db;
+}
+
+/** Persist clock offset (local Date.now() - Turso UTC ms) locally so offline sales use true UTC. */
+export function setLocalClockSkewMs(skewMs: number) {
+  const db = getDatabase();
+  const cleanSkew = Number.isFinite(skewMs) && Math.abs(skewMs) > 60000 ? Math.round(skewMs) : 0;
+  db.prepare('INSERT OR REPLACE INTO local_meta(key, value) VALUES(?, ?)').run('clock_skew_ms', String(cleanSkew));
+}
+
+/** Return current UTC ISO timestamp calibrated against Turso server clock (immune to wrong Windows timezone). */
+export function getCorrectedNowIso(): string {
+  const db = getDatabase();
+  try {
+    const row = db.prepare("SELECT value FROM local_meta WHERE key = 'clock_skew_ms'").get() as { value: string } | undefined;
+    const skewMs = row ? Number(row.value) : 0;
+    if (Number.isFinite(skewMs) && Math.abs(skewMs) > 60000) {
+      return new Date(Date.now() - skewMs).toISOString();
+    }
+  } catch {}
+  return new Date().toISOString();
 }
 
