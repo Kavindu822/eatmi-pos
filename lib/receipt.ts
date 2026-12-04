@@ -700,7 +700,7 @@ export function generateZReportHtml({
     ${topItems.length > 0 ? `
       <div class="divider"></div>
       <div class="section-title">TOP SELLING ITEMS</div>
-      ${topItems.slice(0, 15).map(it => `
+      ${topItems.map(it => `
         <div class="row" style="font-size: 9.5px;">
           <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 65%;">${it.name} (x${it.qty})</span>
           <span class="bold">${formatRupees(it.revenue)}</span>
